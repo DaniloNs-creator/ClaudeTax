@@ -26,10 +26,15 @@ st.subheader("O que mais importa agora")
 for item in dados.DESTAQUES:
     st.markdown(f"- {item}")
 
+st.subheader("Correções sobre o parecer à diretoria")
+st.caption("Pontos em que o parecer de 13/12/2026 diverge do dossiê ou da verificação de 14/12/2026. O app já usa a versão correta.")
+st.dataframe(pd.DataFrame(dados.CORRECOES, columns=["Tema", "Parecer dizia", "Correto"]), hide_index=True,
+             use_container_width=True)
+
 st.subheader("Próximas obrigações")
 cal = pd.DataFrame(dados.CALENDARIO, columns=["Data", "Obrigação", "Situação", "Observação"])
 cal["Data"] = pd.to_datetime(cal["Data"]).dt.date
-proximas = cal[cal["Data"] >= hoje()].sort_values("Data").head(8).copy()
+proximas = cal[(cal["Data"] >= hoje()) & (cal["Situação"] != "Não se aplica")].sort_values("Data").head(8).copy()
 proximas["Faltam (dias)"] = proximas["Data"].apply(lambda d: (d - hoje()).days)
 st.dataframe(
     proximas[["Data", "Faltam (dias)", "Obrigação", "Situação", "Observação"]],

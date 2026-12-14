@@ -23,7 +23,7 @@ with st.sidebar:
     ibs = st.number_input("IBS 2027 (%)", 0.0, 30.0, c.IBS_2027 * 100, 0.05) / 100
     inclui = st.toggle(
         "Base do ICMS inclui IBS/CBS", value=True,
-        help="Leitura do Boletim SEFA-PR 028/2026 citada no dossiê. A confirmar.",
+        help="Confirmado pela SEFA-PR (Boletim 28/2026) a partir de 2027; há controvérsia judicial.",
     )
 
 v26 = c.preco_venda_2026(liquida, icms, ipi)

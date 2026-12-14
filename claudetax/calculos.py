@@ -258,3 +258,268 @@ def validar_classificacao(ncm: str, cst: str, cclasstrib: str) -> list[str]:
     elif cst and not ccl.startswith(cst):
         erros.append("cClassTrib incompatível com o CST (prefixo ≠ CST; ver rejeição 1024)")
     return erros
+
+
+# ---------------------------------------------------------------------------
+# Importação item a item (Duimp)
+# ---------------------------------------------------------------------------
+
+def importacao_por_item(itens: list[dict], aliq_cbs: float = CBS_PADRAO_2027,
+                        aliq_ibs_uf: float = IBS_2027_UF, aliq_ibs_mun: float = IBS_2027_MUN,
+                        icms_base_inclui_ibs_cbs: bool = True) -> list[dict]:
+    """Calcula cada adição/item da Duimp de 2027.
+
+    Cada item: va, ii (fração), ipi (fração), outros (R$ rateados), icms (fração),
+    uf_consumo, mun_consumo. Devolve os valores por item, incluindo IBS por ente
+    (UF e município do local de consumo, que define o ente destinatário).
+    """
+    saida = []
+    for it in itens:
+        va = float(it.get("va") or 0)
+        ii = va * float(it.get("ii") or 0)
+        ipi = (va + ii) * float(it.get("ipi") or 0)
+        outros = float(it.get("outros") or 0)
+        base = va + ii + ipi + outros
+        cbs = round(base * aliq_cbs, 2)
+        ibs_uf = round(base * aliq_ibs_uf, 2)
+        ibs_mun = round(base * aliq_ibs_mun, 2)
+        aliq_icms = float(it.get("icms") or 0)
+        soma = base + (cbs + ibs_uf + ibs_mun if icms_base_inclui_ibs_cbs else 0)
+        base_icms = soma / (1 - aliq_icms) if aliq_icms < 1 else 0
+        icms = round(base_icms * aliq_icms, 2)
+        saida.append({
+            **it,
+            "ii_valor": round(ii, 2), "ipi_valor": round(ipi, 2), "base_ibs_cbs": round(base, 2),
+            "cbs": cbs, "ibs_uf": ibs_uf, "ibs_mun": ibs_mun, "base_icms": round(base_icms, 2),
+            "icms_valor": icms, "total": round(ii + ipi + cbs + ibs_uf + ibs_mun + icms, 2),
+            "custo_entrada": round(va + ii + outros, 2),
+        })
+    return saida
+
+
+# ---------------------------------------------------------------------------
+# Preço por UF de destino
+# ---------------------------------------------------------------------------
+
+def preco_por_uf(receita_liquida: float, aliq_interestadual: float, aliq_interna_dest: float,
+                 fcp_dest: float, contribuinte: bool, aliq_cbs: float = CBS_PADRAO_2027,
+                 aliq_ibs: float = IBS_2027, icms_base_inclui_ibs_cbs: bool = True,
+                 interna: bool = False) -> dict:
+    """Preço 2027 para uma UF de destino, mantendo a receita líquida.
+
+    * Operação interna: ICMS com a alíquota interna do PR.
+    * Interestadual a contribuinte: ICMS com a alíquota interestadual (4% para
+      importados, Res. Senado 13/2012); o DIFAL fica com o destinatário.
+    * Interestadual a não contribuinte: o remetente recolhe o DIFAL
+      (interna destino + FCP − interestadual), calculado por dentro sobre a mesma
+      base (simplificação de base única).
+    * IBS/CBS por fora, base = valor do produto menos ICMS; o IBS vai para a UF e
+      o município do destino.
+    """
+    t = aliq_cbs + aliq_ibs
+    i = aliq_interna_dest if interna else aliq_interestadual
+    difal = 0.0 if (interna or contribuinte) else max(aliq_interna_dest + fcp_dest - aliq_interestadual, 0.0)
+    carga_icms = i + difal
+    if icms_base_inclui_ibs_cbs:
+        frac = carga_icms * (1 + t) / (1 + carga_icms * t)
+    else:
+        frac = carga_icms
+    p = receita_liquida / (1 - frac)
+    icms_total = p * frac
+    icms_origem = icms_total * (i / carga_icms) if carga_icms else 0.0
+    difal_valor = icms_total - icms_origem
+    base = p - icms_total
+    cbs = base * aliq_cbs
+    ibs = base * aliq_ibs
+    return {
+        "preco_produto": p, "icms_origem": icms_origem, "difal": difal_valor,
+        "cbs": cbs, "ibs": ibs, "total_nota": p + cbs + ibs,
+        "carga": (p + cbs + ibs - receita_liquida) / receita_liquida if receita_liquida else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Crédito presumido de CBS sobre o estoque (LC 214 art. 381; Dec. 12.955 art. 605 ss.)
+# ---------------------------------------------------------------------------
+
+HIPOTESES_ESTOQUE = {
+    "I - regime cumulativo em 31/12/2026": True,
+    "II - ST/monofásico listado": True,
+    "III - vedação parcial de crédito": True,
+    "Não elegível (crédito integral de PIS/Cofins)": False,
+    "Excluído (alíquota zero, isenção, suspensão, imobilizado, usado)": False,
+}
+
+
+def credito_estoque_item(origem: str, hipotese: str, custo: float, pis_cofins_imp_pago: float,
+                         fracao_vedada: float = 1.0) -> float:
+    """Crédito presumido de um item do inventário de 31/12/2026.
+
+    * Nacional: 9,25% sobre o custo de aquisição.
+    * Importado: PIS/Cofins-Importação efetivamente pagos (sem o adicional da Cofins).
+    * Hipótese III: só a parcela sujeita à vedação (fracao_vedada).
+    """
+    if not HIPOTESES_ESTOQUE.get(hipotese, False):
+        return 0.0
+    if origem.lower().startswith("import"):
+        valor = pis_cofins_imp_pago
+    else:
+        valor = custo * PIS_COFINS_NC
+    if hipotese.startswith("III"):
+        valor *= fracao_vedada
+    return round(valor, 2)
+
+
+def parcelas_estoque(total: float, mes_apropriacao: int, ano: int = 2027, n: int = 12) -> list[tuple[str, float]]:
+    """12 parcelas mensais iguais a partir do período seguinte à apropriação."""
+    if total <= 0:
+        return []
+    base = round(total / n, 2)
+    parcelas = []
+    m, a = mes_apropriacao, ano
+    for k in range(n):
+        m += 1
+        if m > 12:
+            m, a = 1, a + 1
+        valor = base if k < n - 1 else round(total - base * (n - 1), 2)
+        parcelas.append((f"{m:02d}/{a}", valor))
+    return parcelas
+
+
+# ---------------------------------------------------------------------------
+# PUC de PIS/Cofins (IN RFB 2.355/2026)
+# ---------------------------------------------------------------------------
+
+def plano_puc(saldos: list[dict], debito_cbs_mensal: float, inicio: tuple[int, int] = (2, 2027)) -> dict:
+    """Ordena os pedidos (um por trimestre e por tributo) do mais antigo ao mais novo
+    e simula o consumo contra o débito mensal de CBS.
+
+    saldos: [{"trimestre": "2026T1", "tributo": "PIS", "saldo": 1000.0}, ...]
+    Prazo de uso: 5 anos contados do fim do trimestre.
+    """
+    fim_tri = {"T1": (3, 31), "T2": (6, 30), "T3": (9, 30), "T4": (12, 31)}
+    pedidos = []
+    for s in saldos:
+        tri = str(s["trimestre"]).upper().replace(" ", "")
+        ano = int(tri[:4])
+        mes, dia = fim_tri.get(tri[4:], (12, 31))
+        pedidos.append({
+            **s, "prazo": f"{dia:02d}/{mes:02d}/{ano + 5}",
+            "_ordem": (ano, mes), "_prazo_ano_mes": (ano + 5, mes),
+        })
+    pedidos.sort(key=lambda p: (p["_ordem"], p["tributo"]))
+    restante = [float(p["saldo"]) for p in pedidos]
+    m, a = inicio
+    consumo = []
+    if debito_cbs_mensal > 0 and sum(restante) > 0:
+        for _ in range(120):
+            disp = debito_cbs_mensal
+            usado = 0.0
+            for k, p in enumerate(pedidos):
+                if restante[k] <= 0 or disp <= 0:
+                    continue
+                if (a, m) > p["_prazo_ano_mes"]:
+                    continue
+                u = min(restante[k], disp)
+                restante[k] -= u
+                disp -= u
+                usado += u
+            consumo.append({"competencia": f"{m:02d}/{a}", "usado": round(usado, 2),
+                            "saldo": round(sum(restante), 2)})
+            if sum(restante) <= 0.005:
+                break
+            m += 1
+            if m > 12:
+                m, a = 1, a + 1
+    for p in pedidos:
+        p.pop("_ordem")
+        p.pop("_prazo_ano_mes")
+    return {"pedidos": pedidos, "consumo": consumo, "perdido": round(sum(restante), 2)}
+
+
+# ---------------------------------------------------------------------------
+# Fluxo de caixa mensal de IBS/CBS em 2027
+# ---------------------------------------------------------------------------
+
+def fluxo_caixa_2027(importacoes_mes: float, vendas_mes: float, aliq_total: float,
+                     creditos_outros_mes: float = 0.0, meses: int = 12,
+                     split_payment: bool = False) -> list[dict]:
+    """Fluxo simplificado da apuração mensal não cumulativa de IBS/CBS.
+
+    * Na importação, IBS/CBS são pagos no desembaraço (saída de caixa no mês) e
+      viram crédito na apuração do mesmo mês.
+    * Nas vendas, o débito do mês é pago no mês seguinte (sem split payment) ou
+      retido no recebimento (com split payment, mesmo mês).
+    * Saldo credor é carregado para o mês seguinte.
+    """
+    linhas = []
+    saldo_credor = 0.0
+    a_pagar_anterior = 0.0
+    for m in range(1, meses + 1):
+        pago_import = importacoes_mes * aliq_total
+        debito = vendas_mes * aliq_total
+        creditos = pago_import + creditos_outros_mes + saldo_credor
+        liquido = debito - creditos
+        if liquido >= 0:
+            a_pagar, saldo_credor = liquido, 0.0
+        else:
+            a_pagar, saldo_credor = 0.0, -liquido
+        if split_payment:
+            saida = pago_import + a_pagar
+        else:
+            saida = pago_import + a_pagar_anterior
+        linhas.append({
+            "mes": f"{m:02d}/2027", "pago_importacao": round(pago_import, 2), "debito_vendas": round(debito, 2),
+            "creditos": round(creditos, 2), "apurado": round(a_pagar, 2), "saldo_credor": round(saldo_credor, 2),
+            "saida_caixa": round(saida, 2),
+        })
+        a_pagar_anterior = a_pagar
+    return linhas
+
+
+# ---------------------------------------------------------------------------
+# NF-e: grupo IBSCBS de um item
+# ---------------------------------------------------------------------------
+
+def grupo_ibscbs(vbc: float, p_ibs_uf: float = IBS_2027_UF, p_ibs_mun: float = IBS_2027_MUN,
+                 p_cbs: float = CBS_PADRAO_2027, p_red: float = 0.0, p_dif: float = 0.0) -> dict:
+    """Valores do grupo IBSCBS de um item (alíquotas em fração).
+
+    pRedAliq reduz a alíquota (alíquota efetiva = p × (1 − pRedAliq)); pDif difere
+    parte do valor. Arredondamento a 2 casas por item.
+    """
+    ef_uf = p_ibs_uf * (1 - p_red)
+    ef_mun = p_ibs_mun * (1 - p_red)
+    ef_cbs = p_cbs * (1 - p_red)
+    v_uf_bruto = round(vbc * ef_uf, 2)
+    v_mun_bruto = round(vbc * ef_mun, 2)
+    v_cbs_bruto = round(vbc * ef_cbs, 2)
+    dif_uf = round(v_uf_bruto * p_dif, 2)
+    dif_mun = round(v_mun_bruto * p_dif, 2)
+    dif_cbs = round(v_cbs_bruto * p_dif, 2)
+    return {
+        "vBC": round(vbc, 2),
+        "pIBSUF": p_ibs_uf, "vIBSUF": round(v_uf_bruto - dif_uf, 2), "vDifUF": dif_uf,
+        "pIBSMun": p_ibs_mun, "vIBSMun": round(v_mun_bruto - dif_mun, 2), "vDifMun": dif_mun,
+        "pCBS": p_cbs, "vCBS": round(v_cbs_bruto - dif_cbs, 2), "vDifCBS": dif_cbs,
+        "pAliqEfetUF": ef_uf, "pAliqEfetMun": ef_mun, "pAliqEfetCBS": ef_cbs,
+        "vIBS": round(v_uf_bruto - dif_uf + v_mun_bruto - dif_mun, 2),
+    }
+
+
+def validar_devolucao(qtd_refnfe_raiz: int, itens_com_dfe_ref: int, total_itens: int) -> list[tuple[str, str]]:
+    """Regra da NT 2025.002 v1.53 (produção desde 16/11/2026) para finNFe=4.
+
+    refNFe na raiz (uma só nota) OU DFeReferenciado por item, nunca os dois.
+    Devolve [(código, mensagem)]; lista vazia = aceita.
+    """
+    erros = []
+    if qtd_refnfe_raiz == 0 and itens_com_dfe_ref == 0:
+        erros.append(("321", "Devolução sem nota referenciada"))
+    if qtd_refnfe_raiz > 1:
+        erros.append(("255", "Mais de uma nota referenciada na raiz"))
+    if qtd_refnfe_raiz >= 1 and itens_com_dfe_ref > 0:
+        erros.append(("1010", "refNFe na raiz e DFeReferenciado nos itens ao mesmo tempo"))
+    if qtd_refnfe_raiz == 0 and 0 < itens_com_dfe_ref < total_itens:
+        erros.append(("—", "Há itens sem DFeReferenciado; cada item devolvido precisa da chave de origem (conferir regra no XSD/NT)"))
+    return erros

@@ -15,7 +15,7 @@ df["Status"] = df["Faltam (dias)"].apply(lambda d: "Vencido/em vigor" if d < 0 e
 
 c1, c2 = st.columns(2)
 status = c1.multiselect("Status", df["Status"].unique().tolist(), default=df["Status"].unique().tolist())
-situacao = c2.multiselect("Situação", ["Confirmado", "A confirmar"], default=["Confirmado", "A confirmar"])
+situacao = c2.multiselect("Situação", ["Confirmado", "A confirmar", "Não se aplica"], default=["Confirmado", "A confirmar"])
 f = df[df["Status"].isin(status) & df["Situação"].isin(situacao)].sort_values("Data")
 
 st.dataframe(

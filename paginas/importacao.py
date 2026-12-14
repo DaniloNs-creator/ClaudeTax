@@ -27,7 +27,7 @@ with st.sidebar:
     icms = st.number_input("ICMS-Importação (%)", 0.0, 40.0, 18.0, 0.5) / 100
     inclui = st.toggle(
         "Base do ICMS inclui IBS/CBS (2027–2032)", value=True,
-        help="Leitura do Boletim SEFA-PR 028/2026 citada no dossiê. A confirmar.",
+        help="Confirmado pela SEFA-PR (Boletim 28/2026) a partir de 2027; há controvérsia judicial.",
     )
     st.subheader("Caixa")
     taxa = st.number_input("Custo do dinheiro (% a.m.)", 0.0, 10.0, 1.2, 0.1) / 100
